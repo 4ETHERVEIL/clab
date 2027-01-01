@@ -34,7 +34,8 @@ Aplikasi Android (Kotlin + Jetpack Compose) berbahasa Indonesia untuk terhubung 
 - **Tab Notebook**:
   - Membuka berkas `.ipynb` dari `/content` atau mengimpor dari penyimpanan HP, membuat notebook baru, serta melihat status **Tersimpan / Belum tersimpan** dan path di `/content`.
   - Menjalankan cell kode satu per satu, **Jalankan Semua** (berhenti saat error), **Jalankan dari cell ini**, **Stop**, dan **Restart kernel** pada kernel yang sama dengan tab Kode.
-  - Output per cell: `stdout`/`stderr` streaming, gambar/plot PNG/JPEG, hasil `execute_result`, traceback error, dan `clear_output`.
+  - Output per cell: `stdout`/`stderr` streaming, gambar/plot PNG/JPEG, hasil `execute_result`, traceback error, dan `clear_output`. Output teks tampil dalam kotak ringkas (±140 dp) yang bisa di-scroll **tanpa batas karakter**, kode ANSI dibersihkan, dan progress bar `\r` (mis. pip/tqdm) diruntuhkan menjadi baris progres terakhir. Saat cell berjalan, kotak output mengikuti bagian bawah otomatis selama tidak digulir ke atas.
+  - Status eksekusi per cell terlihat jelas: **Menunggu giliran**, **Berjalan (timer)**, **Selesai (durasi)**, **Gagal (durasi)**, atau **Dihentikan**; saat **Jalankan Semua** aktif, header menampilkan jumlah cell yang sudah selesai dan banner memberi tahu saat seluruh eksekusi selesai.
   - Cell **Code / Markdown / Raw**; menambah cell di bawah/atas, duplikat, hapus, pindah atas/bawah, ubah tipe, hapus output. Markdown dirender (termasuk tabel) dan bisa diketuk untuk diedit.
   - **Simpan**, **Simpan Sebagai**, dan **Ekspor** `.ipynb` ke folder `Download`. Draft notebook disimpan otomatis di penyimpanan privat aplikasi agar tidak hilang bila proses aplikasi dimatikan.
   - Pratinjau `.ipynb` di tab File memiliki tombol **Buka di Notebook**.
@@ -233,6 +234,7 @@ Untuk release, daftarkan SHA-1 sertifikat release Anda di Android OAuth client (
    - **Buka dari `/content`** menampilkan pemilih folder dan berkas `.ipynb` di runtime; **Impor `.ipynb` dari HP** memilih berkas dari penyimpanan perangkat (tidak mengubah berkas asli). **Notebook Baru** membuat notebook kosong dengan satu cell Code.
    - Ketuk cell untuk mengedit. Cell Markdown dirender; ketuk teksnya (atau ikon pensil) untuk membuka editor Markdown, lalu tekan **Selesai**.
    - Ikon ▶ pada cell Code atau menu ⋮ menjalankan cell, **Jalankan dari cell ini**, menyisipkan cell di atas/bawah, memindahkan, menduplikasi, mengubah tipe, menghapus output, atau menghapus cell. **Jalankan Semua** berhenti saat ada cell yang error.
+   - Setiap cell menampilkan lencana status eksekusi (Menunggu giliran / Berjalan + timer / Selesai + durasi / Gagal / Dihentikan) sehingga mudah melihat apakah proses sudah selesai. Output teks ada di kotak pendek yang dapat di-scroll; seluruh output ditampilkan tanpa pemotongan 20.000 karakter.
    - **Stop** menghentikan eksekusi (interrupt kernel). **Restart kernel** menghapus state Python di memori.
    - **Simpan** menulis ke path notebook yang sedang dibuka, atau ke `/content/<nama>` untuk notebook baru/impor (tidak menimpa berkas yang sudah ada — gunakan **Simpan Sebagai** dengan nama lain atau buka berkas itu dulu). **Ekspor** menyimpan salinan `.ipynb` ke `Download`.
    - Notebook yang sedang diedit otomatis tersimpan sebagai draft lokal dan dipulihkan saat aplikasi dibuka kembali.

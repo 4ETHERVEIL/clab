@@ -58,13 +58,18 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
@@ -82,6 +87,7 @@ import io.noties.markwon.AbstractMarkwonPlugin
 import io.noties.markwon.Markwon
 import io.noties.markwon.core.MarkwonTheme
 import io.noties.markwon.ext.tables.TablePlugin
+import kotlinx.coroutines.delay
 
 private val COMPACT_BUTTON_PADDING = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
 
@@ -270,11 +276,30 @@ fun NotebookScreen(
 
             if (state.busy || notebookExecuting) {
                 Spacer(Modifier.height(6.dp))
-                LinearProgressIndicator(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp)
-                )
+                ) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    if (notebookExecuting) {
+                        val totalCells = state.runInfo.size
+                        val finishedCells = state.runInfo.values.count {
+                            it.state == NotebookCellRunState.DONE ||
+                                it.state == NotebookCellRunState.FAILED
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = if (state.runAll) {
+                                "Menjalankan notebook • $finishedCells/$totalCells cell selesai"
+                            } else {
+                                "Menjalankan cell..."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
             }
 
             state.message?.let { message ->
@@ -303,7 +328,7 @@ fun NotebookScreen(
                         cell = cell,
                         index = index,
                         cellCount = state.cells.size,
-                        isExecutingCell = state.runningCellId == cell.id,
+                        runInfo = state.runInfo[cell.id],
                         isEditingMarkdown = editingMarkdownCellId == cell.id,
                         editable = !state.busy,
                         canRun = runStartEnabled,
@@ -625,6 +650,89 @@ private fun KernelStatusPill(hasRuntime: Boolean, busy: Boolean) {
 }
 
 @Composable
+private fun NotebookRunStatusPill(info: NotebookCellRunInfo) {
+    val startedAt = info.startedAtMs
+    val running = info.state == NotebookCellRunState.RUNNING && startedAt != null
+    val elapsedMs by produceState<Long?>(
+        initialValue = when {
+            running -> (System.currentTimeMillis() - startedAt!!).coerceAtLeast(0L)
+            else -> info.durationMs
+        },
+        key1 = info.state,
+        key2 = info.startedAtMs,
+        key3 = info.durationMs
+    ) {
+        if (running) {
+            while (true) {
+                value = (System.currentTimeMillis() - startedAt!!).coerceAtLeast(0L)
+                delay(500)
+            }
+        }
+    }
+    val colors = MaterialTheme.colorScheme
+    val label: String
+    val bg: Color
+    val fg: Color
+    when (info.state) {
+        NotebookCellRunState.QUEUED -> {
+            label = "Menunggu giliran"
+            bg = colors.surfaceVariant
+            fg = colors.onSurfaceVariant
+        }
+        NotebookCellRunState.RUNNING -> {
+            label = elapsedMs?.let { "Berjalan ${formatElapsed(it)}" } ?: "Berjalan"
+            bg = colors.primaryContainer
+            fg = colors.onPrimaryContainer
+        }
+        NotebookCellRunState.DONE -> {
+            label = elapsedMs?.let { "Selesai ${formatElapsed(it)}" } ?: "Selesai"
+            bg = colors.secondaryContainer
+            fg = colors.onSecondaryContainer
+        }
+        NotebookCellRunState.FAILED -> {
+            label = elapsedMs?.let { "Gagal ${formatElapsed(it)}" } ?: "Gagal"
+            bg = colors.errorContainer
+            fg = colors.onErrorContainer
+        }
+        NotebookCellRunState.STOPPED -> {
+            label = "Dihentikan"
+            bg = colors.surfaceVariant
+            fg = colors.onSurfaceVariant
+        }
+    }
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = bg
+    ) {
+        Text(
+            text = label,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            style = MaterialTheme.typography.labelSmall,
+            fontSize = 10.sp,
+            color = fg,
+            maxLines = 1
+        )
+    }
+}
+
+private fun formatElapsed(ms: Long): String {
+    val totalSec = (ms / 1000).coerceAtLeast(0L)
+    return when {
+        totalSec < 60 -> "$totalSec dtk"
+        totalSec < 3600 -> {
+            val minutes = totalSec / 60
+            val seconds = (totalSec % 60).toString().padStart(2, '0')
+            "$minutes mnt $seconds dtk"
+        }
+        else -> {
+            val hours = totalSec / 3600
+            val minutes = ((totalSec % 3600) / 60).toString().padStart(2, '0')
+            "$hours j $minutes mnt"
+        }
+    }
+}
+
+@Composable
 private fun NotebookMessageBanner(
     text: String,
     isError: Boolean,
@@ -736,7 +844,7 @@ private fun NotebookCellCard(
     cell: NotebookCell,
     index: Int,
     cellCount: Int,
-    isExecutingCell: Boolean,
+    runInfo: NotebookCellRunInfo?,
     isEditingMarkdown: Boolean,
     editable: Boolean,
     canRun: Boolean,
@@ -747,16 +855,17 @@ private fun NotebookCellCard(
     var menuOpen by remember(cell.id) { mutableStateOf(false) }
     val isCode = cell.type == NotebookCellType.CODE
     val isMarkdown = cell.type == NotebookCellType.MARKDOWN
+    val isExecutingCell = runInfo?.state == NotebookCellRunState.RUNNING
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 1.dp,
-        border = if (isExecutingCell) {
-            BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
-        } else {
-            null
+        border = when (runInfo?.state) {
+            NotebookCellRunState.RUNNING -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+            NotebookCellRunState.FAILED -> BorderStroke(1.dp, MaterialTheme.colorScheme.error)
+            else -> null
         }
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
@@ -782,6 +891,10 @@ private fun NotebookCellCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (runInfo != null) {
+                    Spacer(Modifier.width(6.dp))
+                    NotebookRunStatusPill(runInfo)
+                }
                 Spacer(Modifier.weight(1f))
                 if (isMarkdown && !isEditingMarkdown) {
                     IconButton(
@@ -1016,7 +1129,7 @@ private fun NotebookCellCard(
                 Spacer(Modifier.height(8.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     cell.outputs.forEach { output ->
-                        NotebookOutputView(output)
+                        NotebookOutputView(output, isRunning = isExecutingCell)
                     }
                 }
             }
@@ -1071,50 +1184,27 @@ private fun MarkdownCellView(
 }
 
 @Composable
-private fun NotebookOutputView(output: NotebookOutput) {
+private fun NotebookOutputView(output: NotebookOutput, isRunning: Boolean) {
     when (output.outputType) {
         NotebookOutput.TYPE_STREAM -> {
             val isErr = output.name == "stderr"
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant
-            ) {
-                SelectionContainer {
-                    Text(
-                        text = limitForDisplay(stripAnsiCodes(output.text.orEmpty())).ifEmpty { " " },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(10.dp),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp,
-                        color = if (isErr) MaterialTheme.colorScheme.error
-                        else MaterialTheme.colorScheme.onSurface
-                    )
-                }
-            }
+            TerminalOutputBox(
+                text = output.text.orEmpty(),
+                isRunning = isRunning,
+                contentColor = if (isErr) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.onSurface
+            )
         }
 
         NotebookOutput.TYPE_ERROR -> {
-            val text = stripAnsiCodes(output.traceback.joinToString("\n")).trim()
+            val text = output.traceback.joinToString("\n").trim()
                 .ifEmpty { "${output.ename ?: "Error"}: ${output.evalue.orEmpty()}".trim() }
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.errorContainer
-            ) {
-                SelectionContainer {
-                    Text(
-                        text = limitForDisplay(text),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(10.dp),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp,
-                        color = MaterialTheme.colorScheme.onErrorContainer
-                    )
-                }
-            }
+            TerminalOutputBox(
+                text = text,
+                isRunning = isRunning,
+                containerColor = MaterialTheme.colorScheme.errorContainer,
+                contentColor = MaterialTheme.colorScheme.onErrorContainer
+            )
         }
 
         else -> {
@@ -1140,9 +1230,9 @@ private fun NotebookOutputView(output: NotebookOutput) {
                 val markdownText = output.data["text/markdown"]?.takeIf { it.isNotBlank() }
                 val html = output.data["text/html"]?.takeIf { it.isNotBlank() }
                 when {
-                    plain != null -> OutputPlainText(plain)
-                    jsonText != null -> OutputPlainText(jsonText)
-                    markdownText != null -> OutputPlainText(markdownText)
+                    plain != null -> OutputPlainText(plain, isRunning)
+                    jsonText != null -> OutputPlainText(jsonText, isRunning)
+                    markdownText != null -> OutputPlainText(markdownText, isRunning)
                     html != null -> Text(
                         text = "[Output HTML tidak dirender di aplikasi.]",
                         style = MaterialTheme.typography.bodySmall,
@@ -1160,38 +1250,82 @@ private fun NotebookOutputView(output: NotebookOutput) {
 }
 
 @Composable
-private fun OutputPlainText(text: String) {
+private fun OutputPlainText(text: String, isRunning: Boolean) {
+    TerminalOutputBox(text = text, isRunning = isRunning)
+}
+
+private val OUTPUT_MAX_HEIGHT = 140.dp
+
+/**
+ * Kotak output terminal ringkas yang dapat di-scroll tanpa batas karakter.
+ * Teks lengkap tetap ditampilkan (tanpa batas 20.000 karakter) dan output yang
+ * sedang berjalan mengikuti bagian bawah selama pengguna tidak menggulir ke atas.
+ */
+@Composable
+private fun TerminalOutputBox(
+    text: String,
+    isRunning: Boolean,
+    modifier: Modifier = Modifier,
+    containerColor: Color = MaterialTheme.colorScheme.surfaceVariant,
+    contentColor: Color = MaterialTheme.colorScheme.onSurface
+) {
+    val normalized = remember(text) { normalizeTerminalText(text) }
+    val scrollState = rememberScrollState()
+    var stickToBottom by remember { mutableStateOf(true) }
+
+    LaunchedEffect(scrollState) {
+        snapshotFlow { scrollState.isScrollInProgress }.collect { scrolling ->
+            if (!scrolling) {
+                stickToBottom = !scrollState.canScrollForward
+            }
+        }
+    }
+    LaunchedEffect(normalized, isRunning) {
+        if (isRunning && stickToBottom && !scrollState.isScrollInProgress) {
+            withFrameNanos { }
+            scrollState.scrollTo(scrollState.maxValue)
+        }
+    }
+
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant
+        color = containerColor,
+        modifier = modifier.fillMaxWidth()
     ) {
-        SelectionContainer {
-            Text(
-                text = limitForDisplay(text),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(10.dp),
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                lineHeight = 16.sp,
-                color = MaterialTheme.colorScheme.onSurface
-            )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = OUTPUT_MAX_HEIGHT)
+                .verticalScroll(scrollState)
+                .padding(10.dp)
+        ) {
+            SelectionContainer {
+                Text(
+                    text = normalized.ifEmpty { " " },
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    color = contentColor
+                )
+            }
         }
     }
 }
 
 private val ANSI_REGEX = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")
 
-private fun stripAnsiCodes(text: String): String = ANSI_REGEX.replace(text, "")
-
-private const val MAX_DISPLAY_CHARS = 20_000
-
-/** Membatasi teks yang dirender agar UI tetap ringan; teks lengkap tetap tersimpan di notebook. */
-private fun limitForDisplay(text: String): String =
-    if (text.length <= MAX_DISPLAY_CHARS) {
-        text
-    } else {
-        text.take(MAX_DISPLAY_CHARS) +
-            "\n\n[... output terlalu panjang; hanya $MAX_DISPLAY_CHARS karakter pertama yang ditampilkan. " +
-            "Output lengkap tetap tersimpan di berkas notebook ...]"
+/**
+ * Membuang kode ANSI dan meruntuhkan progress bar berbasis `\r` (tqdm/pip)
+ * menjadi segmen terakhir yang terlihat, persis seperti tampilan terminal.
+ */
+private fun normalizeTerminalText(text: String): String {
+    val plain = ANSI_REGEX.replace(text, "")
+    if ('\r' !in plain) return plain
+    return plain.split('\n').joinToString("\n") { line ->
+        if ('\r' !in line) {
+            line
+        } else {
+            line.split('\r').lastOrNull { it.isNotEmpty() } ?: ""
+        }
     }
+}

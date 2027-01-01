@@ -78,6 +78,14 @@ data class NotebookPickerState(
     val error: String? = null
 )
 
+enum class NotebookCellRunState { QUEUED, RUNNING, DONE, FAILED, STOPPED }
+
+data class NotebookCellRunInfo(
+    val state: NotebookCellRunState,
+    val startedAtMs: Long? = null,
+    val durationMs: Long? = null
+)
+
 data class NotebookUiState(
     val open: Boolean = false,
     val name: String = "notebook_baru.ipynb",
@@ -88,6 +96,8 @@ data class NotebookUiState(
     val busy: Boolean = false,
     val runningCellId: String? = null,
     val runAll: Boolean = false,
+    /** Status eksekusi terakhir per cell (tidak ikut disimpan ke draft). */
+    val runInfo: Map<String, NotebookCellRunInfo> = emptyMap(),
     val message: String? = null,
     val messageIsError: Boolean = false
 ) {
@@ -1159,9 +1169,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun launchNotebookRun(targets: List<String>, multi: Boolean) {
         if (targets.isEmpty()) return
+        val startNow = System.currentTimeMillis()
+        val targetSet = targets.toSet()
+        val nextRunInfo = LinkedHashMap<String, NotebookCellRunInfo>()
+        notebookState.runInfo.forEach { (id, info) ->
+            if (id !in targetSet) nextRunInfo[id] = info
+        }
+        targets.forEach { id ->
+            nextRunInfo[id] = if (multi) {
+                NotebookCellRunInfo(state = NotebookCellRunState.QUEUED)
+            } else {
+                NotebookCellRunInfo(state = NotebookCellRunState.RUNNING, startedAtMs = startNow)
+            }
+        }
         notebookState = notebookState.copy(
             runningCellId = if (multi) null else targets.first(),
             runAll = multi,
+            runInfo = nextRunInfo,
             message = null,
             messageIsError = false
         )
@@ -1187,8 +1211,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 for ((i, id) in targets.withIndex()) {
                     val cell = notebookState.cells.firstOrNull { it.id == id } ?: continue
                     if (cell.type != NotebookCellType.CODE || cell.source.isBlank()) continue
-                    notebookState = notebookState.copy(runningCellId = id)
+                    val cellStart = System.currentTimeMillis()
+                    notebookState = notebookState.copy(
+                        runningCellId = id,
+                        runInfo = notebookState.runInfo + (id to NotebookCellRunInfo(
+                            state = NotebookCellRunState.RUNNING,
+                            startedAtMs = cellStart
+                        ))
+                    )
                     val hadError = executeNotebookCell(kernelId, id, cell.source)
+                    val cellDuration = (System.currentTimeMillis() - cellStart).coerceAtLeast(0L)
+                    notebookState = notebookState.copy(
+                        runInfo = notebookState.runInfo + (id to NotebookCellRunInfo(
+                            state = if (hadError) NotebookCellRunState.FAILED else NotebookCellRunState.DONE,
+                            durationMs = cellDuration
+                        ))
+                    )
                     if (hadError) {
                         failedAt = i
                         break
@@ -1207,6 +1245,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         },
                         isError = true
                     )
+                } else if (multi && failedAt < 0) {
+                    setNotebookMessage(
+                        "Eksekusi notebook selesai: ${targets.size} cell dijalankan tanpa error.",
+                        isError = false
+                    )
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1216,7 +1259,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (myRun == notebookRunId) {
                     notebookExecJob = null
                     notebookKernelId = null
-                    notebookState = notebookState.copy(runningCellId = null, runAll = false)
+                    val finishedInfo = notebookState.runInfo.filterValues {
+                        it.state == NotebookCellRunState.DONE ||
+                            it.state == NotebookCellRunState.FAILED ||
+                            it.state == NotebookCellRunState.STOPPED
+                    }
+                    notebookState = notebookState.copy(
+                        runningCellId = null,
+                        runAll = false,
+                        runInfo = finishedInfo
+                    )
                     if (!jobState.value.active && !isExecuting) {
                         container.foregroundServiceController.stop()
                     }
@@ -1332,9 +1384,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         notebookKernelId = null
         notebookExecJob?.cancel()
         notebookExecJob = null
+        val now = System.currentTimeMillis()
+        val stoppedInfo = LinkedHashMap<String, NotebookCellRunInfo>()
+        notebookState.runInfo.forEach { (id, info) ->
+            when (info.state) {
+                NotebookCellRunState.QUEUED -> Unit
+                NotebookCellRunState.RUNNING -> {
+                    val started = info.startedAtMs
+                    stoppedInfo[id] = NotebookCellRunInfo(
+                        state = NotebookCellRunState.STOPPED,
+                        durationMs = if (started != null) (now - started).coerceAtLeast(0L) else null
+                    )
+                }
+                else -> stoppedInfo[id] = info
+            }
+        }
         notebookState = notebookState.copy(
             runningCellId = null,
             runAll = false,
+            runInfo = stoppedInfo,
             message = message,
             messageIsError = false
         )
