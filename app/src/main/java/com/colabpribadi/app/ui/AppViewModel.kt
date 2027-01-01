@@ -115,15 +115,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         authBusy = true
         authError = null
         viewModelScope.launch {
-            val result = container.authRepository.completeAuthorization(intent)
-            authBusy = false
-            if (result.isSuccess) {
-                container.runtimeManager.refreshAll()
-            } else {
-                authError = result.exceptionOrNull()?.toUserMessage()
-                    ?: "Login gagal. Silakan coba lagi."
+            try {
+                val result = container.authRepository.completeAuthorization(intent)
+                if (result.isSuccess) {
+                    authBusy = false
+                    container.runtimeManager.refreshAll()
+                } else {
+                    authBusy = false
+                    authError = result.exceptionOrNull()?.toUserMessage()
+                        ?: "Login gagal. Silakan coba lagi."
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                authBusy = false
+                authError = t.toUserMessage()
             }
         }
+    }
+
+    /** Membatalkan indikator login yang macet agar pengguna bisa mencoba lagi. */
+    fun cancelAuthAttempt() {
+        authBusy = false
     }
 
     fun onAppForeground() {

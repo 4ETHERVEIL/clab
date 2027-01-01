@@ -5,10 +5,13 @@ import android.content.Intent
 import android.net.Uri
 import android.util.Base64
 import com.colabpribadi.app.BuildConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import net.openid.appauth.AuthState
@@ -115,22 +118,30 @@ class AuthRepository(context: Context) {
 
         val state = AuthState(response, null)
         val tokenResponse: TokenResponse = try {
-            suspendCancellableCoroutine { cont ->
-                service.performTokenRequest(response.createTokenExchangeRequest()) { token, ex ->
-                    if (token != null && ex == null) {
-                        if (cont.isActive) cont.resume(token)
-                    } else {
-                        if (cont.isActive) {
-                            cont.resumeWithException(
-                                AuthException(
-                                    describeAuthException(ex) ?: "Google tidak mengembalikan token.",
-                                    ex
+            withTimeout(TOKEN_EXCHANGE_TIMEOUT_MS) {
+                suspendCancellableCoroutine<TokenResponse> { cont ->
+                    service.performTokenRequest(response.createTokenExchangeRequest()) { token, ex ->
+                        if (token != null && ex == null) {
+                            if (cont.isActive) cont.resume(token)
+                        } else {
+                            if (cont.isActive) {
+                                cont.resumeWithException(
+                                    AuthException(
+                                        describeAuthException(ex) ?: "Google tidak mengembalikan token.",
+                                        ex
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 }
             }
+        } catch (e: TimeoutCancellationException) {
+            return Result.failure(
+                AuthException("Waktu habis saat menghubungi server Google. Periksa koneksi lalu coba lagi.")
+            )
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             return Result.failure(t)
         }
@@ -233,6 +244,7 @@ class AuthRepository(context: Context) {
 
     companion object {
         private const val KEY_AUTH_STATE = "auth_state"
+        private const val TOKEN_EXCHANGE_TIMEOUT_MS = 45_000L
         private const val AUTHORIZATION_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
         private const val TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
         const val SCOPES = "openid email https://www.googleapis.com/auth/colaboratory"

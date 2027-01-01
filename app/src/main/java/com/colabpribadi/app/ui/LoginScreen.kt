@@ -24,6 +24,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -118,6 +119,15 @@ fun LoginScreen(viewModel: AppViewModel, onLogin: () -> Unit) {
                         Icon(Icons.Default.AccountCircle, contentDescription = null)
                         Spacer(Modifier.size(8.dp))
                         Text("Masuk dengan Google")
+                    }
+                }
+                if (viewModel.authBusy) {
+                    Spacer(Modifier.height(4.dp))
+                    TextButton(
+                        onClick = { viewModel.cancelAuthAttempt() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Batalkan proses login")
                     }
                 }
                 Spacer(Modifier.height(8.dp))
