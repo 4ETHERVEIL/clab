@@ -34,6 +34,17 @@ android {
         buildConfigField("String", "REDIRECT_SCHEME", "\"$redirectScheme\"")
     }
 
+    signingConfigs {
+        // Pakai debug keystore yang sama di build lokal maupun GitHub Actions supaya
+        // SHA-1 sertifikat cocok dengan OAuth client Android yang terdaftar.
+        getByName("debug") {
+            storeFile = rootProject.file("keystore/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
