@@ -82,10 +82,10 @@ class AuthRepository(context: Context) {
             redirectUri
         )
             .setScope(SCOPES)
+            .setPromptValues(AuthorizationRequest.Prompt.CONSENT)
             .setAdditionalParameters(
                 mapOf(
-                    "access_type" to "offline",
-                    "prompt" to "consent"
+                    "access_type" to "offline"
                 )
             )
             .build()
