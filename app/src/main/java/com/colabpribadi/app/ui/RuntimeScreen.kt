@@ -265,7 +265,7 @@ fun RuntimeScreen(
                                     fontWeight = FontWeight.Medium
                                 )
                                 Text(
-                                    text = if (spec.eligible) "Tersedia untuk akun Anda"
+                                    text = if (spec.eligible) "Tersedia untuk akun Anda (kuota bisa terbatas)"
                                     else "Tidak tersedia untuk akun / tier ini",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (spec.eligible) MaterialTheme.colorScheme.secondary
@@ -291,7 +291,9 @@ fun RuntimeScreen(
         InfoBanner(
             text = "Runtime dibuat lewat Google Colab API resmi dan muncul di akun Colab Anda. " +
                 "Di tier gratis biasanya hanya boleh ada satu runtime aktif. Runtime tetap hidup selama ada eksekusi di kernel, " +
-                "tetapi Colab dapat menghentikannya otomatis saat idle (sekitar 90 menit) atau mencapai batas masa hidup."
+                "tetapi Colab dapat menghentikannya otomatis saat idle (sekitar 90 menit) atau mencapai batas masa hidup. " +
+                "Label \"Tersedia\" hanya menunjukkan spesifikasi diizinkan untuk akun Anda; kuota waktu GPU/TPU tetap " +
+                "dibatasi Google Colab dan bisa habis walaupun runtime belum dibuat."
         )
 
         Spacer(Modifier.height(8.dp))

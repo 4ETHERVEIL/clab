@@ -19,6 +19,12 @@ fun Throwable.toUserMessage(): String = when (this) {
         isNotFound -> {
             "Runtime tidak ditemukan. Kemungkinan sudah dihentikan otomatis oleh Colab atau dihapus. Muat ulang tab Runtime."
         }
+        isQuotaExceeded() -> {
+            val resource = quotaResourceLabel()
+            "Kuota waktu pemakaian ${resource ?: "runtime"} untuk akun Google Anda sedang habis. " +
+                "Ini batas dari Google Colab, bukan kesalahan aplikasi. Gunakan runtime CPU Standar untuk sementara, " +
+                "tunggu kuota direset otomatis oleh Colab, atau pertimbangkan langganan Colab Pro. Detail: $message"
+        }
         rpcCode == 7 || httpCode == 403 -> {
             "Akses ditolak Google Colab. Pastikan Colab API sudah diaktifkan di Google Cloud, scope colaboratory disetujui, " +
                 "dan akun Anda sudah pernah membuka colab.research.google.com. Detail: $message"
@@ -42,4 +48,22 @@ fun Throwable.toUserMessage(): String = when (this) {
     is JupyterException -> message
     is IOException -> "Tidak dapat terhubung ke server. Periksa koneksi internet Anda."
     else -> message?.takeIf { it.isNotBlank() } ?: "Terjadi kesalahan tidak terduga."
+}
+
+private fun ColabApiException.isQuotaExceeded(): Boolean {
+    val detail = message
+    return detail.contains("usage-time quota exceeded", ignoreCase = true) ||
+        detail.contains("usage quota exhausted", ignoreCase = true)
+}
+
+/** Menyimpulkan jenis resource dari detail pool Colab, misalnya `pool=GPU/T4/STANDARD` menjadi "GPU T4". */
+private fun ColabApiException.quotaResourceLabel(): String? {
+    val pool = Regex("pool=([^\\s)]+)").find(message)?.groupValues?.getOrNull(1) ?: return null
+    return when {
+        pool.startsWith("GPU/T4") -> "GPU T4"
+        pool.startsWith("GPU/") -> "GPU"
+        pool.startsWith("TPU/") -> "TPU"
+        pool.startsWith("CPU/") -> "CPU"
+        else -> null
+    }
 }
