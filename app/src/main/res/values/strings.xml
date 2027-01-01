@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Colab Pribadi</string>
+    <string name="notification_channel_name">Aktivitas Colab</string>
+    <string name="notification_channel_description">Menampilkan status eksekusi kode dan job 24/7</string>
+</resources>
