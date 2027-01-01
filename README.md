@@ -1,6 +1,6 @@
 # Colab Pribadi
 
-Aplikasi Android (Kotlin + Jetpack Compose) berbahasa Indonesia untuk terhubung langsung ke **Google Colab** milik Anda melalui **Colab API resmi** (`colaboratory.googleapis.com`, v1beta) dan runtime proxy Jupyter. Anda login dengan akun Google sendiri memakai OAuth 2.0 + PKCE (AppAuth), membuat/memilih runtime, menulis dan menjalankan kode Python, melihat output teks dan grafik, menjelajahi berkas `/content`, serta menjalankan **Job 24/7 best-effort** dengan auto-resume dan checkpoint.
+Aplikasi Android (Kotlin + Jetpack Compose) berbahasa Indonesia untuk terhubung langsung ke **Google Colab** milik Anda melalui **Colab API resmi** (`colaboratory.googleapis.com`, v1beta) dan runtime proxy Jupyter. Anda login dengan akun Google sendiri memakai OAuth 2.0 + PKCE (AppAuth), membuat/memilih runtime, menulis dan menjalankan kode Python, menjalankan dan mengedit **notebook `.ipynb`**, melihat output teks dan grafik, menjelajahi berkas `/content`, serta menjalankan **Job 24/7 best-effort** dengan auto-resume dan checkpoint.
 
 > Aplikasi ini tidak resmi dan tidak berafiliasi dengan Google. Gunakan sesuai [Google Colab Terms of Service](https://colab.research.google.com/terms/). Colab API masih berstatus beta (v1beta); detail API dapat berubah.
 
@@ -31,6 +31,13 @@ Aplikasi Android (Kotlin + Jetpack Compose) berbahasa Indonesia untuk terhubung 
   - Eksekusi interaktif dengan streaming output real-time (`stdout` / `stderr`), output gambar (PNG/JPEG dari matplotlib/PIL), dan traceback error.
   - Tombol **Stop** (interrupt kernel) dan **Restart kernel**.
   - Panel **Job 24/7** dengan status, log, dan info auto-resume.
+- **Tab Notebook**:
+  - Membuka berkas `.ipynb` dari `/content` atau mengimpor dari penyimpanan HP, membuat notebook baru, serta melihat status **Tersimpan / Belum tersimpan** dan path di `/content`.
+  - Menjalankan cell kode satu per satu, **Jalankan Semua** (berhenti saat error), **Jalankan dari cell ini**, **Stop**, dan **Restart kernel** pada kernel yang sama dengan tab Kode.
+  - Output per cell: `stdout`/`stderr` streaming, gambar/plot PNG/JPEG, hasil `execute_result`, traceback error, dan `clear_output`.
+  - Cell **Code / Markdown / Raw**; menambah cell di bawah/atas, duplikat, hapus, pindah atas/bawah, ubah tipe, hapus output. Markdown dirender (termasuk tabel) dan bisa diketuk untuk diedit.
+  - **Simpan**, **Simpan Sebagai**, dan **Ekspor** `.ipynb` ke folder `Download`. Draft notebook disimpan otomatis di penyimpanan privat aplikasi agar tidak hilang bila proses aplikasi dimatikan.
+  - Pratinjau `.ipynb` di tab File memiliki tombol **Buka di Notebook**.
 - **Tab File**: menjelajah `/content`, membuat folder, mengunggah berkas dari perangkat (maks. 100 MB per unggahan), mengunduh ke folder `Download/Colab Pribadi`, menghapus, serta pratinjau teks (maks. 8 MB, ditampilkan 200.000 byte pertama) dan gambar.
 - **Tab Pengaturan**: info akun & logout, switch foreground service, switch auto-resume, path checkpoint, info Client ID / Redirect URI, dan penjelasan batasan 24/7.
 - **Foreground service** bertipe `specialUse` (Android 14+) agar proses aplikasi tetap hidup saat eksekusi atau job berjalan di latar belakang.
@@ -43,6 +50,8 @@ Aplikasi Android (Kotlin + Jetpack Compose) berbahasa Indonesia untuk terhubung 
 - **Bukan jaminan 24/7.** Google Colab dapat menghentikan runtime yang idle (sekitar 90 menit) dan membatasi masa hidup runtime (sekitar 12 jam untuk Free, 24 jam untuk Pro). Aplikasi **tidak** memalsukan aktivitas untuk menembus batas tersebut. Untuk 24/7 sungguhan, gunakan Compute Engine / Cloud Run / VM berbayar.
 - **Kuota dan eligibility** runtime mengikuti akun Anda. Di tier Free umumnya hanya boleh ada satu runtime aktif.
 - **Mode job detached hanya menangkap log teks** (`stdout`/`stderr`). Grafik/gambar tidak tersedia dalam mode job; gunakan eksekusi interaktif untuk output grafik. `input()` tidak didukung di mode job.
+- **Keterbatasan Notebook**: hanya mendukung **nbformat 4** (format yang dipakai Google Colab; `nbformat_minor` dinaikkan minimal 5 dan `id` cell dibuat/dipertahankan). Fitur interaktif Colab tidak berjalan di aplikasi: **form cell**, **Colab widgets** / `google.colab` interaktif (`output Widget`, `capture`), `ipywidgets`, serta output HTML/JavaScript interaktif (hanya ditampilkan sebagai penanda "tidak dirender"). Rumus LaTeX dan lampiran (attachments) pada cell Markdown tidak dirender. Cell diurutkan ulang lewat menu (bukan drag-and-drop). Ukuran notebook dibatasi sekitar 25 MB. Menjalankan notebook memerlukan runtime terhubung; tanpa runtime Anda tetap bisa membuka, mengedit, dan mengekspor notebook secara lokal.
+- **Eksekusi tidak bisa bersamaan**: kode di tab Kode, notebook, dan Job 24/7 memakai kernel/runtime yang sama sehingga tidak dapat berjalan bersamaan dari aplikasi ini.
 - **Runtime harus pernah siap** dan akun harus pernah menyetujui Terms of Service Colab di <https://colab.research.google.com>.
 - **OAuth consent screen berstatus Testing** membatasi refresh token hanya 7 hari. Untuk pemakaian jangka panjang, publikasikan consent screen ke Production atau gunakan mode Internal (Google Workspace).
 
@@ -220,11 +229,19 @@ Untuk release, daftarkan SHA-1 sertifikat release Anda di Android OAuth client (
    - Tekan **Jalankan** untuk eksekusi interaktif. Output teks mengalir langsung; grafik matplotlib tampil sebagai gambar.
    - **Stop** mengirim interrupt ke kernel. **Restart kernel** mematikan semua state Python di memori (berkas di `/content` tetap ada).
    - Eksekusi interaktif dan Job 24/7 tidak dapat berjalan bersamaan pada satu runtime dari aplikasi ini.
-4. **File**:
+4. **Notebook**:
+   - **Buka dari `/content`** menampilkan pemilih folder dan berkas `.ipynb` di runtime; **Impor `.ipynb` dari HP** memilih berkas dari penyimpanan perangkat (tidak mengubah berkas asli). **Notebook Baru** membuat notebook kosong dengan satu cell Code.
+   - Ketuk cell untuk mengedit. Cell Markdown dirender; ketuk teksnya (atau ikon pensil) untuk membuka editor Markdown, lalu tekan **Selesai**.
+   - Ikon ▶ pada cell Code atau menu ⋮ menjalankan cell, **Jalankan dari cell ini**, menyisipkan cell di atas/bawah, memindahkan, menduplikasi, mengubah tipe, menghapus output, atau menghapus cell. **Jalankan Semua** berhenti saat ada cell yang error.
+   - **Stop** menghentikan eksekusi (interrupt kernel). **Restart kernel** menghapus state Python di memori.
+   - **Simpan** menulis ke path notebook yang sedang dibuka, atau ke `/content/<nama>` untuk notebook baru/impor (tidak menimpa berkas yang sudah ada — gunakan **Simpan Sebagai** dengan nama lain atau buka berkas itu dulu). **Ekspor** menyimpan salinan `.ipynb` ke `Download`.
+   - Notebook yang sedang diedit otomatis tersimpan sebagai draft lokal dan dipulihkan saat aplikasi dibuka kembali.
+5. **File**:
    - Jelajahi `/content`, ketuk folder untuk masuk, ketuk berkas teks/gambar untuk pratinjau.
+   - Pratinjau berkas `.ipynb` memiliki tombol **Buka di Notebook** untuk langsung membukanya di tab Notebook.
    - **Folder** membuat direktori baru di folder aktif; **Unggah** memilih berkas dari perangkat (maks. 100 MB per unggahan).
    - Ikon unduh menyimpan berkas ke `Download/Colab Pribadi` (Android 10+) atau folder penyimpanan aplikasi (Android 8–9). Ikon hapus menghapus permanen.
-5. **Pengaturan**:
+6. **Pengaturan**:
    - **Foreground service** (default aktif): menampilkan notifikasi status dan menjaga proses tetap hidup saat eksekusi/job berjalan. Di Android 13+, izinkan notifikasi saat diminta.
    - **Auto-resume** dan **Path checkpoint** untuk job 24/7 (hanya bisa diubah saat tidak ada job aktif).
    - Info akun, Client ID, Redirect URI, serta tombol **Keluar**.
@@ -312,6 +329,11 @@ Aplikasi ini **tidak** mengirim ping palsu, mengetik kode otomatis, atau memakai
 | Job/eksekusi berhenti saat layar mati atau aplikasi di latar belakang | Matikan optimasi baterai untuk Colab Pribadi di pengaturan sistem (khususnya Android buatan OEM tertentu), dan biarkan foreground service aktif. Beberapa merek tetap dapat menghentikan proses di latar belakang. |
 | Pratinjau berkas ditolak | Pratinjau dibatasi untuk gambar dan teks maks. 8 MB. Gunakan tombol unduh untuk berkas lain. |
 | Unggahan gagal / terlalu besar | Unggahan dari aplikasi dibatasi 100 MB. Untuk berkas lebih besar, unggah lewat browser Colab atau chunk dari dalam notebook. |
+| Notebook gagal dibuka: "Hanya notebook nbformat 4 yang didukung" | Berkas `.ipynb` memakai format lama (nbformat 3). Buka dan simpan ulang di Jupyter/Colab versi baru agar menjadi nbformat 4. |
+| Notebook gagal dibuka: "JSON notebook tidak dapat dibaca" / bukan notebook valid | Berkas rusak atau bukan `.ipynb` walaupun ekstensinya benar. Coba unggah ulang atau buka di Google Colab. |
+| Tombol Simpan menolak: berkas sudah ada | Demi keamanan, notebook baru/impor tidak menimpa berkas di `/content`. Gunakan **Simpan Sebagai** dengan nama lain, atau buka dulu berkas lama lalu edit. |
+| Cell notebook tidak menampilkan widget/form/HTML interaktif | Fitur tersebut memang tidak didukung di aplikasi; jalankan notebook di Google Colab bila membutuhkannya. Output teks/gambar tetap tersimpan di berkas `.ipynb`. |
+| Tombol Jalankan cell nonaktif | Pastikan runtime terhubung, tidak ada eksekusi di tab Kode/notebook lain, Job 24/7 tidak aktif, dan tidak ada proses simpan/buka yang sedang berjalan. |
 
 ---
 
@@ -344,13 +366,17 @@ colab-pribadi/
             │   └── ForegroundServiceController.kt
             ├── service/ColabForegroundService.kt
             ├── settings/SettingsStore.kt
+            ├── notebook/
+            │   ├── NotebookModel.kt      # model cell, output, dokumen notebook
+            │   └── NotebookCodec.kt      # parser/serializer nbformat 4
             ├── util/ErrorMapper.kt       # pesan error berbahasa Indonesia
             └── ui/
                 ├── AppRoot.kt            # navigasi bawah + izin notifikasi
-                ├── AppViewModel.kt       # state & aksi UI
+                ├── AppViewModel.kt       # state & aksi UI (termasuk Notebook)
                 ├── LoginScreen.kt
                 ├── RuntimeScreen.kt
                 ├── CodeScreen.kt
+                ├── NotebookScreen.kt
                 ├── FilesScreen.kt
                 ├── SettingsScreen.kt
                 ├── Components.kt
@@ -361,8 +387,9 @@ colab-pribadi/
 
 - **Colab API**: `GET v1beta/subscription`, `GET v1beta/runtimespecs`, `GET v1beta/runtimes`, `GET v1beta/{runtime}`, `POST v1beta/runtimes?requestId=<uuid>`, `GET v1beta/{operation}`, `DELETE v1beta/{runtime}?allowMissing=true` dengan header `Authorization: Bearer <access token>`.
 - **Runtime proxy**: setiap permintaan ke `connectionInfo.url` menyertakan header `X-Colab-Runtime-Proxy-Token: connectionInfo.token`. Token proxy berlaku sekitar 1 jam dan di-refresh otomatis (API dipanggil ulang bila proxy membalas 401/403 atau token mendekati kedaluwarsa).
-- **Eksekusi**: WebSocket ke `api/kernels/{id}/channels?session_id=...` dengan frame JSON Jupyter legacy; output di-stream sampai status kernel `idle`.
-- **Dependensi utama**: Kotlin 2.0.21, AGP 8.7.3, Compose BOM 2024.12.01, Material 3, AppAuth 0.11.1, OkHttp 4.12.0, kotlinx.serialization 1.7.3, Coroutines 1.9.0. Tanpa Coil (gambar base64 didekode dengan `BitmapFactory`).
+- **Eksekusi**: WebSocket ke `api/kernels/{id}/channels?session_id=...` dengan frame JSON Jupyter legacy; output di-stream sampai status kernel `idle`. `execute_input` memberi `execution_count`, `execute_result`/`display_data` membawa `data` MIME (array teks digabung), `error` membawa `ename`/`evalue`/`traceback`.
+- **Notebook**: `NotebookCodec` membaca dan menulis JSON nbformat 4 (`cells`, `metadata`, `nbformat`, `nbformat_minor`), mempertahankan metadata notebook/cell, output, dan `execution_count`; nama berkas divalidasi tanpa garis miring; draft disimpan di `filesDir/notebook_draft.json` dengan penulisan atomik. Markdown dirender dengan Markwon 4.6.2 (core + tabel).
+- **Dependensi utama**: Kotlin 2.0.21, AGP 8.7.3, Compose BOM 2024.12.01, Material 3, AppAuth 0.11.1, OkHttp 4.12.0, kotlinx.serialization 1.7.3, Coroutines 1.9.0, Markwon 4.6.2 (core + ext-tables). Tanpa Coil (gambar base64 didekode dengan `BitmapFactory`).
 
 ---
 
@@ -371,6 +398,6 @@ colab-pribadi/
 - Token OAuth (access, refresh, ID token) disimpan di `SharedPreferences` privat aplikasi (`colab_auth`). `android:allowBackup="false"` mencegah pencadangan otomatis.
 - Aplikasi tidak mengirim data ke server selain Google APIs resmi (`accounts.google.com`, `oauth2.googleapis.com`, `colaboratory.googleapis.com`, dan runtime proxy milik runtime Colab Anda).
 - Tidak ada analytics, iklan, atau crash reporter pihak ketiga.
-- Berkas checkpoint job disimpan di penyimpanan privat aplikasi (`filesDir/job_checkpoint.bin`).
-- Logout menghapus state OAuth dari perangkat dan menghentikan job yang sedang dipantau; runtime dan berkas di akun Colab tidak dihapus otomatis.
+- Berkas checkpoint job disimpan di penyimpanan privat aplikasi (`filesDir/job_checkpoint.bin`). Draft notebook disimpan di `filesDir/notebook_draft.json` dan dihapus saat logout.
+- Logout menghapus state OAuth, draft notebook, dan state sesi dari perangkat serta menghentikan job yang sedang dipantau; runtime dan berkas di akun Colab tidak dihapus otomatis.
 - Jangan membagikan APK yang sudah tertanam Client ID Anda tanpa mempertimbangkan siapa yang bisa memakainya; pertimbangkan membuat Client ID terpisah per lingkungan (debug/release).

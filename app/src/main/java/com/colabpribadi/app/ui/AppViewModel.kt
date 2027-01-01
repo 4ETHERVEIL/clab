@@ -17,6 +17,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.colabpribadi.app.ColabApp
 import com.colabpribadi.app.api.RuntimeSpec
+import com.colabpribadi.app.notebook.NotebookCell
+import com.colabpribadi.app.notebook.NotebookCellType
+import com.colabpribadi.app.notebook.NotebookCodec
+import com.colabpribadi.app.notebook.NotebookDocument
+import com.colabpribadi.app.notebook.NotebookOutput
 import com.colabpribadi.app.runtime.ContentsClient
 import com.colabpribadi.app.runtime.ExecEvent
 import com.colabpribadi.app.runtime.JobManager
@@ -25,9 +30,24 @@ import com.colabpribadi.app.util.toUserMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import net.openid.appauth.AuthorizationException
+import java.io.ByteArrayOutputStream
 import java.io.File
 
 sealed interface OutputBlock {
@@ -38,8 +58,8 @@ sealed interface OutputBlock {
 }
 
 sealed interface FilePreview {
-    data class Text(val name: String, val content: String) : FilePreview
-    data class Image(val name: String, val bitmap: Bitmap) : FilePreview
+    data class Text(val name: String, val path: String, val content: String) : FilePreview
+    data class Image(val name: String, val path: String, val bitmap: Bitmap) : FilePreview
 }
 
 data class FilesUiState(
@@ -49,6 +69,36 @@ data class FilesUiState(
     val busy: Boolean = false,
     val message: String? = null,
     val preview: FilePreview? = null
+)
+
+data class NotebookPickerState(
+    val dir: String = "",
+    val entries: List<RemoteEntry> = emptyList(),
+    val loading: Boolean = false,
+    val error: String? = null
+)
+
+data class NotebookUiState(
+    val open: Boolean = false,
+    val name: String = "notebook_baru.ipynb",
+    /** Path relatif terhadap /content; kosong berarti belum pernah disimpan ke runtime. */
+    val path: String = "",
+    val cells: List<NotebookCell> = emptyList(),
+    val dirty: Boolean = false,
+    val busy: Boolean = false,
+    val runningCellId: String? = null,
+    val runAll: Boolean = false,
+    val message: String? = null,
+    val messageIsError: Boolean = false
+) {
+    val isExecuting: Boolean get() = runningCellId != null || runAll
+}
+
+private data class NotebookDraft(
+    val name: String,
+    val path: String,
+    val dirty: Boolean,
+    val document: NotebookDocument
 )
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
@@ -155,6 +205,32 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         isExecuting = false
         currentKernelId = null
         filesJob?.cancel()
+        notebookRunId++
+        logoutEpoch++
+        notebookExecJob?.cancel()
+        notebookExecJob = null
+        notebookKernelId = null
+        pickerJob?.cancel()
+        pickerJob = null
+        notebookPicker = null
+        draftJob?.cancel()
+        draftJob = null
+        draftDirty = false
+        notebookMeta = NotebookCodec.defaultMetadata()
+        notebookMinor = 5
+        notebookState = NotebookUiState()
+        val epoch = logoutEpoch
+        runCatching { notebookDraftFile.delete() }
+        viewModelScope.launch(Dispatchers.IO) {
+            notebookDraftMutex.withLock {
+                if (epoch == logoutEpoch) {
+                    runCatching {
+                        notebookDraftFile.delete()
+                        File(app.filesDir, "$NOTEBOOK_DRAFT_FILE.tmp").delete()
+                    }
+                }
+            }
+        }
         container.runtimeManager.onLoggedOut()
         container.authRepository.logout()
         container.foregroundServiceController.stop()
@@ -241,6 +317,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runCode() {
         if (isExecuting) return
+        if (isNotebookExecuting) {
+            outputs = listOf(OutputBlock.Notice("Notebook sedang dijalankan. Hentikan eksekusi notebook terlebih dahulu."))
+            return
+        }
         if (jobState.value.active) {
             outputs = listOf(OutputBlock.Notice("Job 24/7 sedang berjalan. Hentikan job terlebih dahulu sebelum menjalankan kode interaktif."))
             return
@@ -319,7 +399,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun restartKernel() {
-        if (isExecuting || jobState.value.active) return
+        if (isExecuting || isNotebookExecuting || jobState.value.active) return
         if (runtimeState.value.selectedRuntimeName == null || runtimeState.value.activeConnection == null) {
             outputs = outputs + OutputBlock.Notice("Belum ada runtime yang terhubung.")
             return
@@ -349,6 +429,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             is ExecEvent.ClearOutput -> {
                 if (!event.wait) outputs = emptyList()
             }
+            is ExecEvent.Executed -> Unit
             is ExecEvent.Busy -> Unit
         }
     }
@@ -390,10 +471,946 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun stripAnsi(text: String): String = ANSI_REGEX.replace(text, "")
 
     // ---------------------------------------------------------------------
+    // Notebook (.ipynb)
+    // ---------------------------------------------------------------------
+    var notebookState by mutableStateOf(NotebookUiState())
+        private set
+    var notebookPicker by mutableStateOf<NotebookPickerState?>(null)
+        private set
+
+    val isNotebookExecuting: Boolean get() = notebookState.isExecuting
+
+    private var notebookMeta: JsonObject = NotebookCodec.defaultMetadata()
+    private var notebookMinor: Int = 5
+    private var notebookExecJob: Job? = null
+    private var notebookKernelId: String? = null
+    private var notebookRunId = 0
+    @Volatile
+    private var logoutEpoch = 0
+    private var pickerJob: Job? = null
+    private var draftJob: Job? = null
+    private var draftDirty = false
+    private val notebookDraftMutex = Mutex()
+    private val notebookDraftFile: File get() = File(app.filesDir, NOTEBOOK_DRAFT_FILE)
+
+    private fun runtimeConnected(): Boolean =
+        runtimeState.value.selectedRuntimeName != null && runtimeState.value.activeConnection != null
+
+    private fun notebookBusyOrExecuting(): Boolean = notebookState.busy || isNotebookExecuting
+
+    fun dismissNotebookMessage() {
+        notebookState = notebookState.copy(message = null, messageIsError = false)
+    }
+
+    private fun setNotebookMessage(text: String?, isError: Boolean = false) {
+        notebookState = notebookState.copy(message = text, messageIsError = isError)
+    }
+
+    // --- Draft lokal (bertahan saat proses aplikasi dimatikan) -----------------
+
+    private fun restoreNotebookDraft() {
+        viewModelScope.launch {
+            val epoch = logoutEpoch
+            val draft = withContext(Dispatchers.IO) { loadNotebookDraftSync() } ?: return@launch
+            if (epoch != logoutEpoch) return@launch
+            if (notebookState.open || notebookState.busy) return@launch
+            notebookMeta = draft.document.metadata
+            notebookMinor = draft.document.nbformatMinor
+            notebookState = NotebookUiState(
+                open = true,
+                name = draft.name,
+                path = draft.path,
+                cells = draft.document.cells,
+                dirty = draft.dirty,
+                message = "Draft notebook dipulihkan.",
+                messageIsError = false
+            )
+        }
+    }
+
+    private fun loadNotebookDraftSync(): NotebookDraft? {
+        return runCatching {
+            val file = notebookDraftFile
+            if (!file.exists()) return@runCatching null
+            val root = container.json.parseToJsonElement(file.readText()).jsonObject
+            val docObj = root["document"] as? JsonObject ?: return@runCatching null
+            val doc = NotebookCodec.fromJsonObject(docObj)
+            val name = (root["name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: "notebook_baru.ipynb"
+            val path = (root["path"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            val dirty = (root["dirty"] as? JsonPrimitive)?.booleanOrNull ?: false
+            NotebookDraft(name, path, dirty, doc)
+        }.getOrNull()
+    }
+
+    private fun scheduleNotebookDraftSave() {
+        draftDirty = true
+        if (draftJob?.isActive == true) return
+        draftJob = viewModelScope.launch {
+            while (draftDirty) {
+                draftDirty = false
+                delay(500)
+                saveNotebookDraftNow()
+            }
+        }
+    }
+
+    private suspend fun saveNotebookDraftNow() {
+        val state = notebookState
+        if (!state.open) return
+        val doc = NotebookDocument(
+            cells = state.cells,
+            metadata = notebookMeta,
+            nbformat = 4,
+            nbformatMinor = notebookMinor
+        )
+        val wrapper = buildJsonObject {
+            put("version", 1)
+            put("name", state.name)
+            put("path", state.path)
+            put("dirty", state.dirty)
+            put("document", NotebookCodec.toJsonObject(doc))
+        }
+        val text = wrapper.toString()
+        val epoch = logoutEpoch
+        withContext(Dispatchers.IO) {
+            notebookDraftMutex.withLock {
+                if (epoch != logoutEpoch) return@withLock
+                runCatching {
+                    val tmp = File(app.filesDir, "$NOTEBOOK_DRAFT_FILE.tmp")
+                    tmp.writeText(text)
+                    if (!tmp.renameTo(notebookDraftFile)) {
+                        notebookDraftFile.writeText(text)
+                        tmp.delete()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyNotebookDocument(
+        doc: NotebookDocument,
+        name: String,
+        path: String,
+        dirty: Boolean,
+        message: String? = null,
+        messageIsError: Boolean = false
+    ) {
+        notebookMeta = doc.metadata
+        notebookMinor = doc.nbformatMinor
+        notebookState = NotebookUiState(
+            open = true,
+            name = name,
+            path = path,
+            cells = doc.cells,
+            dirty = dirty,
+            message = message,
+            messageIsError = messageIsError
+        )
+        scheduleNotebookDraftSave()
+    }
+
+    private fun buildNotebookBytes(): ByteArray = NotebookCodec.encode(
+        NotebookDocument(
+            cells = notebookState.cells,
+            metadata = notebookMeta,
+            nbformat = 4,
+            nbformatMinor = notebookMinor
+        )
+    ).toByteArray(Charsets.UTF_8)
+
+    // --- Buka / baru / simpan / ekspor ----------------------------------------
+
+    fun newNotebook(name: String = "notebook_baru.ipynb") {
+        if (notebookBusyOrExecuting()) {
+            setNotebookMessage("Tunggu proses notebook selesai atau hentikan eksekusi terlebih dahulu.", true)
+            return
+        }
+        val normalized = NotebookCodec.normalizeNotebookName(name)
+        if (normalized == null) {
+            setNotebookMessage(
+                "Nama notebook tidak valid. Gunakan nama berkas tanpa garis miring, misalnya notebook_baru.ipynb.",
+                true
+            )
+            return
+        }
+        val doc = NotebookDocument(
+            cells = listOf(
+                NotebookCell(id = NotebookCodec.newCellId(), type = NotebookCellType.CODE, source = "")
+            ),
+            metadata = NotebookCodec.defaultMetadata(),
+            nbformat = 4,
+            nbformatMinor = 5
+        )
+        applyNotebookDocument(doc, name = normalized, path = "", dirty = true, message = null)
+    }
+
+    fun openNotebookFromPath(path: String, displayName: String? = null) {
+        if (notebookBusyOrExecuting()) {
+            setNotebookMessage("Tunggu proses notebook selesai atau hentikan eksekusi terlebih dahulu.", true)
+            return
+        }
+        if (!runtimeConnected()) {
+            setNotebookMessage("Runtime belum terhubung. Buka tab Runtime untuk membuat atau memilih runtime.", true)
+            return
+        }
+        val normalized = ContentsClient.normalizeUserPath(path)
+        if (normalized.isEmpty()) {
+            setNotebookMessage("Path notebook tidak valid.", true)
+            return
+        }
+        notebookState = notebookState.copy(busy = true, message = null, messageIsError = false)
+        viewModelScope.launch {
+            try {
+                val stat = container.contentsClient.stat(normalized)
+                if (stat == null) {
+                    notebookState = notebookState.copy(busy = false)
+                    setNotebookMessage("Berkas /content/$normalized tidak ditemukan di runtime.", true)
+                    return@launch
+                }
+                if (stat.size > MAX_NOTEBOOK_BYTES) {
+                    notebookState = notebookState.copy(busy = false)
+                    setNotebookMessage("Berkas notebook terlalu besar (maksimal 25 MB).", true)
+                    return@launch
+                }
+                val bytes = container.contentsClient.downloadBytes(normalized)
+                if (bytes.size > MAX_NOTEBOOK_BYTES) {
+                    notebookState = notebookState.copy(busy = false)
+                    setNotebookMessage("Berkas notebook terlalu besar (maksimal 25 MB).", true)
+                    return@launch
+                }
+                val doc = withContext(Dispatchers.Default) {
+                    NotebookCodec.parseOrThrow(bytes.toString(Charsets.UTF_8))
+                }
+                val name = displayName?.takeIf { it.isNotBlank() } ?: normalized.substringAfterLast('/')
+                applyNotebookDocument(
+                    doc = doc,
+                    name = name,
+                    path = normalized,
+                    dirty = false,
+                    message = "Notebook dibuka dari /content/$normalized"
+                )
+            } catch (e: CancellationException) {
+                notebookState = notebookState.copy(busy = false)
+                throw e
+            } catch (e: Throwable) {
+                notebookState = notebookState.copy(busy = false)
+                setNotebookMessage("Gagal membuka notebook: ${e.toUserMessage()}", true)
+            }
+        }
+    }
+
+    fun openNotebookFromUri(uri: Uri) {
+        if (notebookBusyOrExecuting()) {
+            setNotebookMessage("Tunggu proses notebook selesai atau hentikan eksekusi terlebih dahulu.", true)
+            return
+        }
+        var displayName = "notebook_${System.currentTimeMillis()}.ipynb"
+        try {
+            app.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && !c.isNull(idx)) {
+                        c.getString(idx)?.takeIf { it.isNotBlank() }?.let { displayName = it }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Nama fallback dipakai bila provider tidak memberi metadata.
+        }
+        val safeName = displayName.replace('/', '_').replace('\\', '_')
+        val normalizedName = NotebookCodec.normalizeNotebookName(safeName)
+            ?: "notebook_${System.currentTimeMillis()}.ipynb"
+        notebookState = notebookState.copy(busy = true, message = null, messageIsError = false)
+        viewModelScope.launch {
+            try {
+                val doc = withContext(Dispatchers.IO) {
+                    val bytes = readUriBytesLimited(uri, MAX_NOTEBOOK_BYTES)
+                    NotebookCodec.parseOrThrow(bytes.toString(Charsets.UTF_8))
+                }
+                applyNotebookDocument(
+                    doc = doc,
+                    name = normalizedName,
+                    path = "",
+                    dirty = true,
+                    message = "Notebook diimpor dari perangkat. Tekan Simpan untuk menyalinnya ke /content/$normalizedName."
+                )
+            } catch (e: CancellationException) {
+                notebookState = notebookState.copy(busy = false)
+                throw e
+            } catch (e: Throwable) {
+                notebookState = notebookState.copy(busy = false)
+                setNotebookMessage("Gagal membuka notebook dari perangkat: ${e.toUserMessage()}", true)
+            }
+        }
+    }
+
+    private fun readUriBytesLimited(uri: Uri, maxBytes: Long): ByteArray {
+        val input = app.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Berkas tidak dapat dibuka.")
+        input.use { stream ->
+            val out = ByteArrayOutputStream()
+            val buffer = ByteArray(64 * 1024)
+            var total = 0L
+            while (true) {
+                val n = stream.read(buffer)
+                if (n < 0) break
+                total += n
+                if (total > maxBytes) {
+                    throw IllegalArgumentException(
+                        "Berkas terlalu besar (maksimal ${maxBytes / (1024 * 1024)} MB)."
+                    )
+                }
+                out.write(buffer, 0, n)
+            }
+            return out.toByteArray()
+        }
+    }
+
+    fun saveNotebook() {
+        val state = notebookState
+        if (!state.open) return
+        if (state.busy || state.isExecuting) {
+            setNotebookMessage("Hentikan eksekusi atau tunggu proses selesai sebelum menyimpan.", true)
+            return
+        }
+        if (!runtimeConnected()) {
+            setNotebookMessage(
+                "Runtime belum terhubung. Notebook hanya bisa disimpan ke /content setelah runtime terhubung.",
+                true
+            )
+            return
+        }
+        val currentPath = state.path
+        val target = currentPath.ifBlank { state.name }
+        notebookState = notebookState.copy(busy = true)
+        viewModelScope.launch {
+            try {
+                if (currentPath.isBlank()) {
+                    val existing = container.contentsClient.stat(target)
+                    if (existing != null) {
+                        notebookState = notebookState.copy(busy = false)
+                        setNotebookMessage(
+                            "Berkas /content/$target sudah ada. Gunakan \"Simpan Sebagai\" dengan nama lain.",
+                            true
+                        )
+                        return@launch
+                    }
+                }
+                val bytes = buildNotebookBytes()
+                container.contentsClient.uploadBytes(target, bytes)
+                notebookState = notebookState.copy(
+                    busy = false,
+                    name = target.substringAfterLast('/'),
+                    path = target,
+                    dirty = false
+                )
+                setNotebookMessage("Tersimpan di /content/$target", false)
+                scheduleNotebookDraftSave()
+            } catch (e: CancellationException) {
+                notebookState = notebookState.copy(busy = false)
+                throw e
+            } catch (e: Throwable) {
+                notebookState = notebookState.copy(busy = false)
+                setNotebookMessage("Gagal menyimpan notebook: ${e.toUserMessage()}", true)
+            }
+        }
+    }
+
+    fun saveNotebookAs(rawName: String) {
+        val state = notebookState
+        if (!state.open) return
+        if (state.busy || state.isExecuting) {
+            setNotebookMessage("Hentikan eksekusi atau tunggu proses selesai sebelum menyimpan.", true)
+            return
+        }
+        val normalized = NotebookCodec.normalizeNotebookName(rawName)
+        if (normalized == null) {
+            setNotebookMessage(
+                "Nama berkas tidak valid. Gunakan nama tanpa garis miring, misalnya notebook_baru.ipynb.",
+                true
+            )
+            return
+        }
+        if (!runtimeConnected()) {
+            setNotebookMessage(
+                "Runtime belum terhubung. Notebook hanya bisa disimpan ke /content setelah runtime terhubung.",
+                true
+            )
+            return
+        }
+        notebookState = notebookState.copy(busy = true)
+        viewModelScope.launch {
+            try {
+                val existing = container.contentsClient.stat(normalized)
+                if (existing != null) {
+                    notebookState = notebookState.copy(busy = false)
+                    setNotebookMessage(
+                        "Berkas /content/$normalized sudah ada. Buka berkas itu untuk menimpanya, atau pilih nama lain.",
+                        true
+                    )
+                    return@launch
+                }
+                val bytes = buildNotebookBytes()
+                container.contentsClient.uploadBytes(normalized, bytes)
+                notebookState = notebookState.copy(
+                    busy = false,
+                    name = normalized,
+                    path = normalized,
+                    dirty = false
+                )
+                setNotebookMessage("Tersimpan sebagai /content/$normalized", false)
+                scheduleNotebookDraftSave()
+            } catch (e: CancellationException) {
+                notebookState = notebookState.copy(busy = false)
+                throw e
+            } catch (e: Throwable) {
+                notebookState = notebookState.copy(busy = false)
+                setNotebookMessage("Gagal menyimpan notebook: ${e.toUserMessage()}", true)
+            }
+        }
+    }
+
+    fun exportNotebook() {
+        val state = notebookState
+        if (!state.open) return
+        if (state.busy || state.isExecuting) {
+            setNotebookMessage("Hentikan eksekusi atau tunggu proses selesai sebelum mengekspor.", true)
+            return
+        }
+        val name = state.name
+        val bytes = buildNotebookBytes()
+        notebookState = notebookState.copy(busy = true)
+        viewModelScope.launch {
+            try {
+                val savedTo = withContext(Dispatchers.IO) {
+                    saveToDownloads(name, "application/x-ipynb+json", bytes)
+                }
+                notebookState = notebookState.copy(busy = false)
+                setNotebookMessage("Notebook diekspor ke: $savedTo", false)
+            } catch (e: CancellationException) {
+                notebookState = notebookState.copy(busy = false)
+                throw e
+            } catch (e: Throwable) {
+                notebookState = notebookState.copy(busy = false)
+                setNotebookMessage("Gagal mengekspor notebook: ${e.toUserMessage()}", true)
+            }
+        }
+    }
+
+    // --- Pemilih berkas .ipynb di /content -----------------------------------
+
+    fun openNotebookPicker() {
+        if (!runtimeConnected()) {
+            setNotebookMessage("Runtime belum terhubung. Buka tab Runtime untuk membuat atau memilih runtime.", true)
+            return
+        }
+        if (notebookBusyOrExecuting()) {
+            setNotebookMessage("Tunggu proses notebook selesai atau hentikan eksekusi terlebih dahulu.", true)
+            return
+        }
+        notebookPicker = NotebookPickerState(loading = true)
+        loadNotebookPickerDir("")
+    }
+
+    private fun loadNotebookPickerDir(dir: String) {
+        pickerJob?.cancel()
+        val cleanDir = ContentsClient.normalizeUserPath(dir)
+        val current = notebookPicker ?: NotebookPickerState()
+        notebookPicker = current.copy(dir = cleanDir, loading = true, error = null)
+        pickerJob = viewModelScope.launch {
+            try {
+                val all = container.contentsClient.list(cleanDir)
+                val filtered = all
+                    .filter { it.isDirectory || it.name.endsWith(".ipynb", ignoreCase = true) }
+                    .sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+                if (notebookPicker?.dir == cleanDir) {
+                    notebookPicker = notebookPicker?.copy(entries = filtered, loading = false, error = null)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (notebookPicker?.dir == cleanDir) {
+                    notebookPicker = notebookPicker?.copy(
+                        entries = emptyList(),
+                        loading = false,
+                        error = "Gagal memuat daftar: ${e.toUserMessage()}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun notebookPickerUp() {
+        val dir = notebookPicker?.dir ?: return
+        if (dir.isEmpty()) return
+        loadNotebookPickerDir(dir.substringBeforeLast('/', ""))
+    }
+
+    fun refreshNotebookPicker() {
+        val picker = notebookPicker ?: return
+        loadNotebookPickerDir(picker.dir)
+    }
+
+    fun onNotebookPickerEntry(entry: RemoteEntry) {
+        if (entry.isDirectory) {
+            loadNotebookPickerDir(entry.path)
+        } else {
+            val path = entry.path
+            val name = entry.name
+            dismissNotebookPicker()
+            openNotebookFromPath(path, name)
+        }
+    }
+
+    fun dismissNotebookPicker() {
+        pickerJob?.cancel()
+        pickerJob = null
+        notebookPicker = null
+    }
+
+    // --- Edit cell ------------------------------------------------------------
+
+    private fun canModifyNotebookStructure(): Boolean =
+        notebookState.open && !notebookState.busy && !isNotebookExecuting
+
+    private fun newNotebookCellId(existing: List<NotebookCell>): String {
+        val ids = existing.mapTo(HashSet()) { it.id }
+        while (true) {
+            val candidate = NotebookCodec.newCellId()
+            if (candidate !in ids) return candidate
+        }
+    }
+
+    private fun updateNotebookCells(transform: (MutableList<NotebookCell>) -> Unit) {
+        val cells = notebookState.cells.toMutableList()
+        transform(cells)
+        notebookState = notebookState.copy(cells = cells, dirty = true)
+        scheduleNotebookDraftSave()
+    }
+
+    private fun updateNotebookCellById(
+        cellId: String,
+        scheduleDraft: Boolean = true,
+        transform: (NotebookCell) -> NotebookCell
+    ) {
+        val cells = notebookState.cells
+        val idx = cells.indexOfFirst { it.id == cellId }
+        if (idx < 0) return
+        val updated = cells.toMutableList()
+        updated[idx] = transform(updated[idx])
+        notebookState = notebookState.copy(cells = updated, dirty = true)
+        if (scheduleDraft) scheduleNotebookDraftSave()
+    }
+
+    fun updateNotebookCellSource(cellId: String, source: String) {
+        if (!notebookState.open || notebookState.busy) return
+        val cells = notebookState.cells
+        val idx = cells.indexOfFirst { it.id == cellId }
+        if (idx < 0 || cells[idx].source == source) return
+        updateNotebookCellById(cellId) { it.copy(source = source) }
+    }
+
+    fun setNotebookCellType(cellId: String, type: NotebookCellType) {
+        if (!canModifyNotebookStructure()) return
+        val cell = notebookState.cells.firstOrNull { it.id == cellId } ?: return
+        if (cell.type == type) return
+        updateNotebookCellById(cellId) {
+            it.copy(type = type, executionCount = null, outputs = emptyList())
+        }
+    }
+
+    fun addNotebookCellAtEnd(type: NotebookCellType) {
+        if (!canModifyNotebookStructure()) return
+        val newCell = NotebookCell(
+            id = newNotebookCellId(notebookState.cells),
+            type = type,
+            source = ""
+        )
+        updateNotebookCells { it.add(newCell) }
+    }
+
+    fun insertNotebookCell(anchorCellId: String, below: Boolean, type: NotebookCellType) {
+        if (!canModifyNotebookStructure()) return
+        val cells = notebookState.cells
+        val idx = cells.indexOfFirst { it.id == anchorCellId }
+        if (idx < 0) {
+            addNotebookCellAtEnd(type)
+            return
+        }
+        val insertAt = (if (below) idx + 1 else idx).coerceIn(0, cells.size)
+        val newCell = NotebookCell(id = newNotebookCellId(cells), type = type, source = "")
+        updateNotebookCells { it.add(insertAt, newCell) }
+    }
+
+    fun duplicateNotebookCell(cellId: String) {
+        if (!canModifyNotebookStructure()) return
+        val cells = notebookState.cells
+        val idx = cells.indexOfFirst { it.id == cellId }
+        if (idx < 0) return
+        val copy = cells[idx].copy(
+            id = newNotebookCellId(cells),
+            executionCount = null,
+            outputs = emptyList()
+        )
+        updateNotebookCells { it.add(idx + 1, copy) }
+    }
+
+    fun deleteNotebookCell(cellId: String) {
+        if (!canModifyNotebookStructure()) return
+        if (notebookState.cells.none { it.id == cellId }) return
+        updateNotebookCells { it.removeAll { c -> c.id == cellId } }
+    }
+
+    fun moveNotebookCell(cellId: String, delta: Int) {
+        if (!canModifyNotebookStructure()) return
+        val cells = notebookState.cells
+        val idx = cells.indexOfFirst { it.id == cellId }
+        val target = idx + delta
+        if (idx < 0 || target !in cells.indices) return
+        updateNotebookCells {
+            val item = it.removeAt(idx)
+            it.add(target, item)
+        }
+    }
+
+    fun clearNotebookCellOutput(cellId: String) {
+        if (!canModifyNotebookStructure()) return
+        if (notebookState.cells.none { it.id == cellId }) return
+        updateNotebookCellById(cellId) { it.copy(executionCount = null, outputs = emptyList()) }
+    }
+
+    // --- Eksekusi cell --------------------------------------------------------
+
+    private fun canStartNotebookRun(): Boolean {
+        if (!notebookState.open) return false
+        if (notebookState.busy) {
+            setNotebookMessage("Tunggu proses notebook selesai terlebih dahulu.", true)
+            return false
+        }
+        if (isNotebookExecuting) return false
+        if (isExecuting) {
+            setNotebookMessage(
+                "Kode di tab Kode sedang dijalankan. Tunggu sampai selesai atau tekan Stop.",
+                true
+            )
+            return false
+        }
+        if (jobState.value.active) {
+            setNotebookMessage(
+                "Job 24/7 sedang berjalan. Hentikan job terlebih dahulu sebelum menjalankan notebook.",
+                true
+            )
+            return false
+        }
+        if (!runtimeConnected()) {
+            setNotebookMessage(
+                "Belum ada runtime yang terhubung. Buka tab Runtime untuk membuat atau memilih runtime.",
+                true
+            )
+            return false
+        }
+        return true
+    }
+
+    fun runNotebookCell(cellId: String) {
+        if (!canStartNotebookRun()) return
+        val cell = notebookState.cells.firstOrNull { it.id == cellId } ?: return
+        if (cell.type != NotebookCellType.CODE) return
+        if (cell.source.isBlank()) {
+            setNotebookMessage("Cell kosong. Tulis kode terlebih dahulu.", true)
+            return
+        }
+        launchNotebookRun(listOf(cellId), multi = false)
+    }
+
+    fun runNotebookFromCell(cellId: String) {
+        if (!canStartNotebookRun()) return
+        val cells = notebookState.cells
+        val idx = cells.indexOfFirst { it.id == cellId }
+        if (idx < 0) return
+        val targets = cells.drop(idx)
+            .filter { it.type == NotebookCellType.CODE && it.source.isNotBlank() }
+            .map { it.id }
+        if (targets.isEmpty()) {
+            setNotebookMessage("Tidak ada cell kode berisi untuk dijalankan.", true)
+            return
+        }
+        launchNotebookRun(targets, multi = true)
+    }
+
+    fun runAllNotebookCells() {
+        if (!canStartNotebookRun()) return
+        val targets = notebookState.cells
+            .filter { it.type == NotebookCellType.CODE && it.source.isNotBlank() }
+            .map { it.id }
+        if (targets.isEmpty()) {
+            setNotebookMessage("Tidak ada cell kode berisi untuk dijalankan.", true)
+            return
+        }
+        launchNotebookRun(targets, multi = true)
+    }
+
+    private fun launchNotebookRun(targets: List<String>, multi: Boolean) {
+        if (targets.isEmpty()) return
+        notebookState = notebookState.copy(
+            runningCellId = if (multi) null else targets.first(),
+            runAll = multi,
+            message = null,
+            messageIsError = false
+        )
+        if (container.settingsStore.useForegroundService.value) {
+            container.foregroundServiceController.startOrUpdate(
+                if (multi) "Menjalankan notebook" else "Menjalankan cell notebook",
+                "Menyiapkan kernel..."
+            )
+        }
+        notebookExecJob?.cancel()
+        val myRun = ++notebookRunId
+        notebookExecJob = viewModelScope.launch {
+            var failedAt = -1
+            try {
+                val kernelId = container.jupyterClient.ensureKernel()
+                notebookKernelId = kernelId
+                if (container.settingsStore.useForegroundService.value) {
+                    container.foregroundServiceController.startOrUpdate(
+                        if (multi) "Menjalankan notebook" else "Menjalankan cell notebook",
+                        "Cell sedang dieksekusi..."
+                    )
+                }
+                for ((i, id) in targets.withIndex()) {
+                    val cell = notebookState.cells.firstOrNull { it.id == id } ?: continue
+                    if (cell.type != NotebookCellType.CODE || cell.source.isBlank()) continue
+                    notebookState = notebookState.copy(runningCellId = id)
+                    val hadError = executeNotebookCell(kernelId, id, cell.source)
+                    if (hadError) {
+                        failedAt = i
+                        break
+                    }
+                }
+                if (failedAt >= 0 && multi) {
+                    val remaining = targets.drop(failedAt + 1).count { id ->
+                        val c = notebookState.cells.firstOrNull { it.id == id }
+                        c != null && c.type == NotebookCellType.CODE && c.source.isNotBlank()
+                    }
+                    setNotebookMessage(
+                        if (remaining > 0) {
+                            "Eksekusi dihentikan karena error. $remaining cell setelahnya tidak dijalankan."
+                        } else {
+                            "Eksekusi selesai, tetapi salah satu cell menghasilkan error."
+                        },
+                        isError = true
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                setNotebookMessage("Gagal menjalankan notebook: ${e.toUserMessage()}", true)
+            } finally {
+                if (myRun == notebookRunId) {
+                    notebookExecJob = null
+                    notebookKernelId = null
+                    notebookState = notebookState.copy(runningCellId = null, runAll = false)
+                    if (!jobState.value.active && !isExecuting) {
+                        container.foregroundServiceController.stop()
+                    }
+                    scheduleNotebookDraftSave()
+                }
+            }
+        }
+    }
+
+    private suspend fun executeNotebookCell(kernelId: String, cellId: String, code: String): Boolean {
+        var hadError = false
+        var pendingClear = false
+        fun applyPendingClear() {
+            if (pendingClear) {
+                pendingClear = false
+                updateNotebookCellById(cellId, scheduleDraft = false) { it.copy(outputs = emptyList()) }
+            }
+        }
+        updateNotebookCellById(cellId, scheduleDraft = false) { it.copy(outputs = emptyList(), executionCount = null) }
+        container.jupyterClient.execute(kernelId, code) { event ->
+            when (event) {
+                is ExecEvent.Stream -> {
+                    applyPendingClear()
+                    if (event.text.isNotEmpty()) {
+                        updateNotebookCellById(cellId, scheduleDraft = false) { cell ->
+                            val last = cell.outputs.lastOrNull()
+                            if (last != null &&
+                                last.outputType == NotebookOutput.TYPE_STREAM &&
+                                last.name == event.name
+                            ) {
+                                cell.copy(
+                                    outputs = cell.outputs.dropLast(1) +
+                                        last.copy(text = (last.text ?: "") + event.text)
+                                )
+                            } else {
+                                cell.copy(
+                                    outputs = cell.outputs + NotebookOutput(
+                                        outputType = NotebookOutput.TYPE_STREAM,
+                                        name = event.name,
+                                        text = event.text
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                is ExecEvent.Display -> {
+                    applyPendingClear()
+                    val output = NotebookOutput(
+                        outputType = event.outputType,
+                        data = event.data,
+                        executionCount = event.executionCount
+                    )
+                    updateNotebookCellById(cellId, scheduleDraft = false) { cell ->
+                        cell.copy(
+                            outputs = cell.outputs + output,
+                            executionCount = event.executionCount ?: cell.executionCount
+                        )
+                    }
+                }
+
+                is ExecEvent.Error -> {
+                    hadError = true
+                    applyPendingClear()
+                    val cleanTb = stripAnsi(event.traceback).trim()
+                    val lines = if (cleanTb.isEmpty()) {
+                        listOf("${event.ename}: ${event.evalue}")
+                    } else {
+                        cleanTb.split('\n')
+                    }
+                    val output = NotebookOutput(
+                        outputType = NotebookOutput.TYPE_ERROR,
+                        ename = event.ename,
+                        evalue = event.evalue,
+                        traceback = lines
+                    )
+                    updateNotebookCellById(cellId, scheduleDraft = false) { it.copy(outputs = it.outputs + output) }
+                }
+
+                is ExecEvent.Executed -> {
+                    val count = event.executionCount
+                    if (count != null) {
+                        updateNotebookCellById(cellId, scheduleDraft = false) { it.copy(executionCount = count) }
+                    }
+                }
+
+                is ExecEvent.ClearOutput -> {
+                    if (event.wait) {
+                        pendingClear = true
+                    } else {
+                        updateNotebookCellById(cellId, scheduleDraft = false) { it.copy(outputs = emptyList()) }
+                    }
+                }
+
+                is ExecEvent.Busy -> Unit
+            }
+        }
+        return hadError
+    }
+
+    fun stopNotebookExecution() {
+        if (!isNotebookExecuting) return
+        stopNotebookExecutionInternal(
+            interrupt = true,
+            message = "Eksekusi notebook dihentikan oleh pengguna."
+        )
+    }
+
+    private fun stopNotebookExecutionInternal(interrupt: Boolean, message: String) {
+        val kernelId = notebookKernelId
+        notebookRunId++
+        notebookKernelId = null
+        notebookExecJob?.cancel()
+        notebookExecJob = null
+        notebookState = notebookState.copy(
+            runningCellId = null,
+            runAll = false,
+            message = message,
+            messageIsError = false
+        )
+        if (!jobState.value.active && !isExecuting) {
+            container.foregroundServiceController.stop()
+        }
+        if (interrupt && kernelId != null) {
+            viewModelScope.launch {
+                try {
+                    container.jupyterClient.interruptKernel(kernelId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    // Best-effort.
+                }
+            }
+        }
+        scheduleNotebookDraftSave()
+    }
+
+    fun restartNotebookKernel() {
+        if (!notebookState.open) return
+        if (notebookState.busy) return
+        if (isNotebookExecuting || isExecuting || jobState.value.active) {
+            setNotebookMessage("Hentikan eksekusi atau job terlebih dahulu sebelum restart kernel.", true)
+            return
+        }
+        if (!runtimeConnected()) {
+            setNotebookMessage("Runtime belum terhubung.", true)
+            return
+        }
+        notebookState = notebookState.copy(busy = true)
+        viewModelScope.launch {
+            try {
+                val kernelId = container.jupyterClient.ensureKernel()
+                container.jupyterClient.restartKernel(kernelId)
+                notebookState = notebookState.copy(busy = false)
+                setNotebookMessage("Kernel di-restart. Semua state Python di memori dihapus.", false)
+            } catch (e: CancellationException) {
+                notebookState = notebookState.copy(busy = false)
+                throw e
+            } catch (e: Throwable) {
+                notebookState = notebookState.copy(busy = false)
+                setNotebookMessage("Gagal restart kernel: ${e.toUserMessage()}", true)
+            }
+        }
+    }
+
+    private fun onSelectedRuntimeChanged() {
+        if (isExecuting) {
+            runId++
+            currentKernelId = null
+            executionJob?.cancel()
+            executionJob = null
+            isExecuting = false
+            outputs = outputs + OutputBlock.Notice("[Runtime diganti; eksekusi dihentikan]")
+            if (!jobState.value.active && !isNotebookExecuting) {
+                container.foregroundServiceController.stop()
+            }
+        }
+        if (isNotebookExecuting) {
+            stopNotebookExecutionInternal(
+                interrupt = false,
+                message = "Runtime diganti. Eksekusi notebook dihentikan; jalankan ulang cell pada runtime yang baru."
+            )
+        }
+    }
+
+    // ---------------------------------------------------------------------
     // Job 24/7
     // ---------------------------------------------------------------------
     fun startJob() {
-        if (isExecuting) return
+        if (isExecuting || isNotebookExecuting) {
+            outputs = listOf(OutputBlock.Notice("Hentikan eksekusi kode/notebook terlebih dahulu sebelum memulai job."))
+            return
+        }
         if (jobState.value.active) return
         val code = codeText
         if (code.isBlank()) {
@@ -596,7 +1613,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                     }
                     if (bitmap != null) {
-                        filesState = filesState.copy(busy = false, preview = FilePreview.Image(entry.name, bitmap))
+                        filesState = filesState.copy(
+                            busy = false,
+                            preview = FilePreview.Image(entry.name, entry.path, bitmap)
+                        )
                     } else {
                         filesState = filesState.copy(busy = false, message = "Gambar tidak dapat didekode.")
                     }
@@ -606,7 +1626,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     val suffix = if (bytes.size > limit) "\n\n[... pratinjau dipotong pada 200.000 byte ...]" else ""
                     filesState = filesState.copy(
                         busy = false,
-                        preview = FilePreview.Text(entry.name, sliced.toString(Charsets.UTF_8) + suffix)
+                        preview = FilePreview.Text(
+                            entry.name,
+                            entry.path,
+                            sliced.toString(Charsets.UTF_8) + suffix
+                        )
                     )
                 }
             } catch (e: CancellationException) {
@@ -707,21 +1731,44 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         container.settingsStore.setUseForegroundService(enabled)
         if (jobState.value.active) {
             container.jobManager.onForegroundSettingChanged()
-        } else if (isExecuting) {
+        } else if (isExecuting || isNotebookExecuting) {
             if (enabled) {
-                container.foregroundServiceController.startOrUpdate("Menjalankan kode di Colab", "Kode sedang dieksekusi...")
+                if (isNotebookExecuting) {
+                    container.foregroundServiceController.startOrUpdate(
+                        "Menjalankan notebook",
+                        "Cell notebook sedang dieksekusi..."
+                    )
+                } else {
+                    container.foregroundServiceController.startOrUpdate(
+                        "Menjalankan kode di Colab",
+                        "Kode sedang dieksekusi..."
+                    )
+                }
             } else {
                 container.foregroundServiceController.stop()
             }
         }
     }
 
+    init {
+        restoreNotebookDraft()
+        viewModelScope.launch {
+            runtimeState
+                .map { it.selectedRuntimeName }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect { onSelectedRuntimeChanged() }
+        }
+    }
+
     companion object {
         private const val MAX_UPLOAD_BYTES = 100L * 1024 * 1024
         private const val MAX_PREVIEW_BYTES = 8L * 1024 * 1024
+        private const val MAX_NOTEBOOK_BYTES = 25L * 1024 * 1024
+        private const val NOTEBOOK_DRAFT_FILE = "notebook_draft.json"
         private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "gif", "webp", "bmp")
         private val TEXT_EXTS = setOf(
-            "txt", "py", "md", "json", "csv", "tsv", "log", "yaml", "yml",
+            "txt", "py", "md", "ipynb", "json", "csv", "tsv", "log", "yaml", "yml",
             "xml", "html", "js", "css", "sh", "ini", "cfg", "toml"
         )
         private val ANSI_REGEX = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")

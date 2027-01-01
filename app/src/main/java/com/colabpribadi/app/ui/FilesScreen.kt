@@ -65,7 +65,8 @@ import com.colabpribadi.app.runtime.RemoteEntry
 @Composable
 fun FilesScreen(
     viewModel: AppViewModel,
-    onGoRuntime: () -> Unit
+    onGoRuntime: () -> Unit,
+    onOpenNotebook: () -> Unit = {}
 ) {
     val runtimeState by viewModel.runtimeState.collectAsStateWithLifecycle()
     val files = viewModel.filesState
@@ -74,10 +75,22 @@ fun FilesScreen(
 
     var showNewFolder by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<RemoteEntry?>(null) }
+    var pendingNotebookOpen by remember { mutableStateOf<Pair<String, String>?>(null) }
     val uploadLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) viewModel.uploadUri(uri)
+    }
+
+    val openInNotebook: (String, String) -> Unit = { path, name ->
+        viewModel.dismissPreview()
+        val nb = viewModel.notebookState
+        if (nb.open && nb.dirty) {
+            pendingNotebookOpen = path to name
+        } else {
+            viewModel.openNotebookFromPath(path, name)
+            onOpenNotebook()
+        }
     }
 
     LaunchedEffect(selectedRuntime, hasRuntime) {
@@ -346,7 +359,43 @@ fun FilesScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { viewModel.dismissPreview() }) { Text("Tutup") }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (preview is FilePreview.Text &&
+                        preview.name.endsWith(".ipynb", ignoreCase = true)
+                    ) {
+                        TextButton(onClick = { openInNotebook(preview.path, preview.name) }) {
+                            Text("Buka di Notebook")
+                        }
+                    }
+                    TextButton(onClick = { viewModel.dismissPreview() }) { Text("Tutup") }
+                }
+            }
+        )
+    }
+
+    pendingNotebookOpen?.let { (path, name) ->
+        AlertDialog(
+            onDismissRequest = { pendingNotebookOpen = null },
+            title = { Text("Buang perubahan notebook?") },
+            text = {
+                Text(
+                    "Notebook \"${viewModel.notebookState.name}\" masih memiliki perubahan yang belum disimpan. " +
+                        "Membuka \"$name\" akan membuang perubahan tersebut."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingNotebookOpen = null
+                        viewModel.openNotebookFromPath(path, name)
+                        onOpenNotebook()
+                    }
+                ) {
+                    Text("Buang & Buka", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingNotebookOpen = null }) { Text("Batal") }
             }
         )
     }

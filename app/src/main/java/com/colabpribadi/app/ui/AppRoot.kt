@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Memory
@@ -37,6 +38,7 @@ private data class MainTab(val label: String, val icon: ImageVector)
 private val TABS = listOf(
     MainTab("Runtime", Icons.Default.Memory),
     MainTab("Kode", Icons.Default.Code),
+    MainTab("Notebook", Icons.AutoMirrored.Filled.MenuBook),
     MainTab("File", Icons.Default.Folder),
     MainTab("Pengaturan", Icons.Default.Settings)
 )
@@ -98,7 +100,7 @@ private fun MainScaffold(viewModel: AppViewModel) {
                 0 -> RuntimeScreen(
                     viewModel = viewModel,
                     onGoCode = { tab = 1 },
-                    onGoFiles = { tab = 2 }
+                    onGoFiles = { tab = 3 }
                 )
 
                 1 -> CodeScreen(
@@ -106,9 +108,15 @@ private fun MainScaffold(viewModel: AppViewModel) {
                     onGoRuntime = { tab = 0 }
                 )
 
-                2 -> FilesScreen(
+                2 -> NotebookScreen(
                     viewModel = viewModel,
                     onGoRuntime = { tab = 0 }
+                )
+
+                3 -> FilesScreen(
+                    viewModel = viewModel,
+                    onGoRuntime = { tab = 0 },
+                    onOpenNotebook = { tab = 2 }
                 )
 
                 else -> SettingsScreen(viewModel = viewModel)

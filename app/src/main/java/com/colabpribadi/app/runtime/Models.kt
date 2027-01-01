@@ -32,8 +32,14 @@ class ContentNotFoundException(message: String = "Berkas atau folder tidak ditem
 
 sealed interface ExecEvent {
     data class Stream(val name: String, val text: String) : ExecEvent
-    data class Display(val data: Map<String, String>) : ExecEvent
+    data class Display(
+        val data: Map<String, String>,
+        val executionCount: Int? = null,
+        val outputType: String = "display_data"
+    ) : ExecEvent
+
     data class Error(val ename: String, val evalue: String, val traceback: String) : ExecEvent
+    data class Executed(val executionCount: Int?) : ExecEvent
     data class Busy(val executing: Boolean) : ExecEvent
     data class ClearOutput(val wait: Boolean) : ExecEvent
 }

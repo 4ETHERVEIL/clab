@@ -54,6 +54,7 @@ fun CodeScreen(
     val runtimeState by viewModel.runtimeState.collectAsStateWithLifecycle()
     val jobState by viewModel.jobState.collectAsStateWithLifecycle()
     val hasRuntime = runtimeState.selectedRuntimeName != null && runtimeState.activeConnection != null
+    val notebookExecuting = viewModel.isNotebookExecuting
     val jobLogText = jobState.log.takeLast(20_000)
     val jobLogScroll = rememberScrollState()
 
@@ -144,7 +145,7 @@ fun CodeScreen(
             ) {
                 Button(
                     onClick = { viewModel.runCode() },
-                    enabled = hasRuntime && !viewModel.isExecuting && !jobState.active,
+                    enabled = hasRuntime && !viewModel.isExecuting && !jobState.active && !notebookExecuting,
                     modifier = Modifier.weight(1f)
                 ) {
                     if (viewModel.isExecuting) {
@@ -178,7 +179,7 @@ fun CodeScreen(
             ) {
                 OutlinedButton(
                     onClick = { viewModel.restartKernel() },
-                    enabled = hasRuntime && !viewModel.isExecuting && !jobState.active,
+                    enabled = hasRuntime && !viewModel.isExecuting && !jobState.active && !notebookExecuting,
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -324,7 +325,7 @@ fun CodeScreen(
             ) {
                 Button(
                     onClick = { viewModel.startJob() },
-                    enabled = hasRuntime && !viewModel.isExecuting && !jobState.active && viewModel.codeText.isNotBlank(),
+                    enabled = hasRuntime && !viewModel.isExecuting && !jobState.active && !notebookExecuting && viewModel.codeText.isNotBlank(),
                     modifier = Modifier.weight(1f)
                 ) {
                     Text("Mulai Job")

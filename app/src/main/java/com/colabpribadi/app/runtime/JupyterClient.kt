@@ -7,6 +7,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -14,6 +15,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -342,11 +344,26 @@ class JupyterClient(
                             if (text.isNotEmpty()) onEvent(ExecEvent.Stream(name, text))
                         }
 
+                        "execute_input" -> {
+                            val count = content["execution_count"]?.let { el ->
+                                runCatching { el.jsonPrimitive.intOrNull }.getOrNull()
+                            }
+                            onEvent(ExecEvent.Executed(count))
+                        }
+
                         "display_data", "execute_result", "update_display_data" -> {
                             val dataObj = content["data"]?.let { runCatching { it.jsonObject }.getOrNull() }
                             if (dataObj != null) {
                                 val map = dataObj.mapValues { (_, v) -> jsonElementToText(v) }
-                                onEvent(ExecEvent.Display(map))
+                                val count = content["execution_count"]?.let { el ->
+                                    runCatching { el.jsonPrimitive.intOrNull }.getOrNull()
+                                }
+                                val outputType = if (msgType == "update_display_data") {
+                                    "display_data"
+                                } else {
+                                    msgType
+                                }
+                                onEvent(ExecEvent.Display(map, count, outputType))
                             }
                         }
 
@@ -401,8 +418,13 @@ class JupyterClient(
         throw JupyterDisconnectedException("Koneksi ke kernel berakhir sebelum eksekusi selesai.")
     }
 
-    private fun jsonElementToText(element: JsonElement): String =
-        if (element is JsonPrimitive) element.contentOrNull ?: element.toString() else element.toString()
+    private fun jsonElementToText(element: JsonElement): String = when (element) {
+        is JsonPrimitive -> element.contentOrNull ?: element.toString()
+        is JsonArray -> element.joinToString("") { child ->
+            if (child is JsonPrimitive) child.contentOrNull ?: child.toString() else child.toString()
+        }
+        else -> element.toString()
+    }
 
     private fun buildExecuteFrame(msgId: String, sessionId: String, code: String): JsonObject =
         buildJsonObject {
